@@ -181,7 +181,8 @@ typedef enum {
     CARET_WPS,       /* WPS 文字：Word 对象模型 GetPoint（见 wps.c） */
     CARET_WPP,       /* WPS 演示：PowerPoint 对象模型 Bound* + 点→像素（见 wps.c） */
     CARET_ET,        /* WPS 表格：Excel 对象模型 ActiveCell + 点→像素（见 wps.c） */
-    CARET_FLUTTER    /* Flutter：引擎锚点缓存（caret 被引擎销毁后的兜底，见 caret.c） */
+    CARET_FLUTTER,   /* Flutter：引擎锚点缓存（caret 被引擎销毁后的兜底，见 caret.c） */
+    CARET_ACCESSKIT_CONTROL /* AccessKit 文本控件无精确矩形时退到左上角首行（近似，见 caret.c） */
 } CaretSource;
 typedef struct { int x, y, h, w; int found; int depth; CaretSource source; } CaretPos;
 /* w 与 depth 只是**诊断信息**（w=矩形宽、depth=文本模式在焦点链上的层数，-1=该通道

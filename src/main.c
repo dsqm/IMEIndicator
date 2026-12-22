@@ -392,6 +392,7 @@ static const WCHAR* SrcName(CaretSource s) {
     case CARET_WPP:       return L"wpp";
     case CARET_ET:        return L"et";
     case CARET_FLUTTER:   return L"flutter";
+    case CARET_ACCESSKIT_CONTROL: return L"ak_control";
     default:              return L"none";
     }
 }

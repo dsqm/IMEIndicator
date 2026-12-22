@@ -50,6 +50,7 @@ https://docs.qq.com/aio/DRWtMY3FQS0ZHRGRG
 | WPS 演示（`wpp.exe`，窗口类 `PP12FrameClass`） | 光标矩形退化为屏幕原点处的 1×1 假矩形，MSAA 返回同一份数据 | PowerPoint 对象模型 COM：以 `Selection.Type == 3` 判定文本编辑态，再逐字符求框定位插入点，点→像素按线性标定换算 |
 | WPS 表格（`et.exe`，窗口类 `XLMAIN`） | 同「通用接口不可见」 | Excel 对象模型 COM，与上两项共用同一套实现 |
 | Flutter 应用（焦点控件类名 `FLUTTERVIEW`） | 引擎仅暴露一个 1×1 的文本起点光标；首次拼音上屏后该光标被销毁，同一焦点会话内不再重建，此后其余通道均取不到位置 | 采信该 1×1 锚点（高度记为 1）并缓存；采信前校验其是否落在焦点元素矩形内 |
+| GPUI / AccessKit（Argus 等，UIA `FrameworkId` 为 `AccessKit`） | GUI 线程无系统光标；MSAA 无 caret；无 `TextPattern2`；`TextPattern` 单行框只给折叠选区的零宽矩形，空框与多行框不给字符几何 | 单行有文本时采信原始零宽插入点（`uia_sel`）；空框、多行框取不到几何时退到聚焦文本控件左缘、顶缘起一个标准行高（`ak_control`，多行框只近似第一行起点） |
 | Chromium / Electron（Obsidian、VS Code、ZCode、GitHub Desktop、Edge 等） | 焦点元素为深层子节点，`isActive` 常为 FALSE，直接读取会取到上一次的选区 | 自焦点元素向上最多 24 层查找文本模式（NVDA 式）；UIA 范围仅接受正常字符格，细条、空、宽块一律改由 MSAA 的 1px 光标条提供 |
 | Qt 6 程序（qBittorrent 等） | 输入时 `rcCaret` 为整个主窗口的矩形 | 整窗、超出焦点控件、尺寸退化三种情形判为无效；2×2 退化光标按行高补齐高度 |
 | DPI 不感知的老程序（MMC、任务计划程序等） | 偏移量随字符数线性增大 | `rcCaret` 按「窗口 DPI ÷ 显示器 DPI」换算 |
@@ -99,4 +100,3 @@ test.bat       # 跑配置层、形状光栅化与图片解码的单元测试
 中间产物（`.obj` / `.res` / 测试 exe）都落在 `obj\`，`bin\` 只放成品 exe。
 
 许可证 GPL-3.0-or-later，见 `LICENSE`。
-

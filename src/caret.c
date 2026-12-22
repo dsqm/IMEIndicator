@@ -182,6 +182,68 @@ static int ElemIsWritableText(IUIAutomationElement* el) {
     return wr;
 }
 
+/* GPUI 的 Windows 无障碍适配器 AccessKit 在 UIA 自报的 FrameworkId。
+   两者的选区几何语义不同：AccessKit 折叠选区直接报零宽插入点，其他
+   提供程序仍须按字符格/像素条规则判读。后续分支只认这个身份，不按
+   进程名或窗口类做专用适配。取不到 FrameworkId 时按非 AccessKit 处理。 */
+static int UiaIsAccessKit(IUIAutomationElement* el) {
+    if (!el) return 0;
+    BSTR fw = NULL;
+    int hit = 0;
+    if (SUCCEEDED(el->get_CurrentFrameworkId(&fw)) && fw) {
+        hit = wcscmp(fw, L"AccessKit") == 0;
+        SysFreeString(fw);
+    }
+    return hit;
+}
+
+/* AccessKit/GPUI 的 TextPattern 折叠选区直接给出零宽插入点矩形：
+   Argus 0.9.2 实测（175% DPI）：
+     · 空框：无矩形；
+     · "ab" 光标在末尾：原始及 Expand(Character) 均为 (1102,41,0,35)；
+     · "ab" 光标在中间：原始为 (1089,41,0,35)，Expand(Character) 变成
+       后一字 "b" 的 13px 字符格；
+     · "中文" 光标在末尾：原始为 (1123,41,0,35)，前一字符格右缘为 1122。
+   故 AccessKit 的精确路径只认未展开的原始矩形，并要求宽为 0；行尾的
+   合法零宽插入点不套用普通字符格的 1 < w ≤ 1.5×h 过滤。调用点已先
+   核对折叠、可写、焦点未离屏；落点仍由 CaretPlausible 统一校验。 */
+static int RectViaAccessKitCaret(CaretPos* out, IUIAutomationTextRange* range,
+                                 const WCHAR* ch) {
+    if (!UiRect(out, range, ch)) return 0;
+    return out->w == 0 && out->h > 0;
+}
+
+/* AccessKit 的空框、多行框没有可用的字符几何（gpui-base 只在单行输入框
+   上一帧布局仍对应当前全文时提供字符位置）。空框只留下焦点文本控件的
+   矩形，不能反推出任意位置的插入点，因此退到控件左上角首行作近似：
+     x = 焦点控件左缘，y = 顶缘，h = 一个标准行高（20 逻辑像素，按显示器
+   DPI 换算），w = 控件宽（仅诊断）。多行框高更大时截到首行，故只近似
+   第一行起点，不跟随后续行的插入点。只有 ViaUiaSelection 已确认该
+   AccessKit 选区折叠、可写且取不到矩形后才调用；其他程序不进入这里。
+   日志 source=ak_control 用于与精确通道（uia_sel）区分。 */
+static int AccessKitControlFallback(CaretPos* out, IUIAutomationElement* focus,
+                                    int depth) {
+    if (!focus || !OwnerIsEditable(focus)) return 0;
+    BOOL off = TRUE;
+    if (FAILED(focus->get_CurrentIsOffscreen(&off)) || off) return 0;
+    RECT r;
+    if (FAILED(focus->get_CurrentBoundingRectangle(&r)) ||
+        r.right <= r.left || r.bottom <= r.top) return 0;
+    HWND fg = GetForegroundWindow();
+    if (!fg) return 0;
+    int lineH = MulDiv(20, (int)MonitorDpi(fg), 96);
+    if (lineH < 1) lineH = 1;
+    int h = r.bottom - r.top;
+    if (h > lineH) h = lineH;
+    out->x = r.left;
+    out->y = r.top;
+    out->w = r.right - r.left;
+    out->h = h;
+    out->depth = depth;
+    out->source = CARET_ACCESSKIT_CONTROL;
+    return 1;
+}
+
 /* 焦点是否在 Win32 弹出菜单（上下文菜单，类名 #32768）上。
    菜单永远没有文本光标，但原来每 15ms 仍会对菜单做 GetFocusedElement +
    两条 UIA 通道各爬 24 层祖先 + MSAA caret 查询 —— 全是对空气输出，右键
@@ -693,6 +755,7 @@ static int ViaUiaSelection(CaretPos* out) {
     int depth = -1;
     IUIAutomationElement* el = UiaFindPattern(focus, FALSE, &depth);
     if (!el) { focus->Release(); return 0; }
+    int accesskit = UiaIsAccessKit(focus);
     out->depth = depth;
     int ok = 0;
     IUnknown* pat = NULL;
@@ -735,7 +798,16 @@ static int ViaUiaSelection(CaretPos* out) {
                         if (accept) {
                             range->MoveEndpointByRange(TextPatternRangeEndpoint_Start,
                                                        range, TextPatternRangeEndpoint_End);
-                            ok = RectViaRange(out, range, L"uia_sel");
+                            if (accesskit) {
+                                /* 精确插入点优先；只有确认是可写折叠选区却没有
+                                   任何矩形（空框/多行框）时，才退到控件级近似。 */
+                                if (RectViaAccessKitCaret(out, range, L"uia_sel"))
+                                    ok = 1;
+                                else if (AccessKitControlFallback(out, focus, depth))
+                                    ok = 1;
+                            } else {
+                                ok = RectViaRange(out, range, L"uia_sel");
+                            }
                         } else {
                             LogChFail(L"uia_sel",
                                       collapsed ? L"read-only text (click in non-editable area)"
@@ -824,6 +896,7 @@ static const WCHAR* CaretSrcName(CaretSource s) {
     case CARET_WPP:       return L"wpp";
     case CARET_ET:        return L"et";
     case CARET_FLUTTER:   return L"flutter";
+    case CARET_ACCESSKIT_CONTROL: return L"ak_control";
     default:              return L"none";
     }
 }
@@ -849,9 +922,11 @@ static void LogNoCaret(const WCHAR* why) {
             goto done;                                                        \
         }                                                                     \
         if (r > 0) {                                                          \
-            if (CaretPlausible(out)) { out->source = (src); goto done; }      \
+            CaretSource gotSrc = out->source == CARET_NONE ? (src) : out->source; \
+            if (CaretPlausible(out)) { out->source = gotSrc; goto done; }     \
+            out->source = CARET_NONE;                                         \
             DbgLog(L"reject %s caret=(%d,%d,w=%d,h=%d,d=%d)",                 \
-                   CaretSrcName(src), out->x, out->y, out->w, out->h, out->depth); \
+                   CaretSrcName(gotSrc), out->x, out->y, out->w, out->h, out->depth); \
         }                                                                     \
     } while (0)
 
