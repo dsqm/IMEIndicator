@@ -61,7 +61,7 @@ rem Library deps live in the sources as #pragma comment(lib) - single source of
 rem truth. Add a pragma next to the code that needs a lib instead of listing it here.
 cl /nologo /O2 /W4 /MT /utf-8 /DUNICODE /D_UNICODE /Brepro /TP /Isrc ^
    /Foobj\main\ ^
-   src\main.c src\config.c src\json.c src\ime.c src\caret.c src\wps.c src\bridge.c src\overlay.c src\shape.c src\image.c src\debug.c ^
+   src\main.c src\config.c src\json.c src\ime.c src\caret.c src\wps.c src\bridge.c src\overlay.c src\shape.c src\image.c src\debug.c src\tray.c ^
    /link /OUT:bin/IMEIndicator.exe ^
    obj\ime.res ^
    /SUBSYSTEM:WINDOWS

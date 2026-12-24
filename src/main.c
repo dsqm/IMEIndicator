@@ -2,6 +2,7 @@
 #include "version.h"    /* 构建脚本按当前日期生成（版本号 = 编译日期） */
 #include "bridge.h"     /* 降权桥：管理员时替本进程跑 WPS 的 COM 查询 */
 #include "wps.h"        /* WpsBridgeHandler：桥子进程的请求处理 */
+#include "tray.h"       /* TrayRegister：托盘图标幂等登记（ADD 失败回退 MODIFY） */
 #include "image.h"      /* ImgShutdown：退出时释放图片缓存 */
 #include <stdlib.h>  /* calloc / free */
 #include <stdio.h>   /* _snwprintf_s */
@@ -32,6 +33,7 @@ volatile LONG g_showDot = 0;
 
 /* 托盘图标重试 */
 #define IDT_TRAY_RETRY   1
+#define TRAY_RETRY_MS    700
 #define TRAY_MAX_RETRY   5
 
 static HWND  g_trayWnd = NULL;
@@ -268,12 +270,20 @@ static void RestartApp(void) {
 }
 
 static BOOL TrayAddIcon(void);   /* 前向声明：explorer 重启时要重新挂图标 */
+static void TrayRetryCancel(void);
 
 static LRESULT CALLBACK TrayWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     /* explorer 重启：系统把整个通知区清空，图标连同悬停提示一起没了，
        必须自己重新挂上。提示文案是**静态**的（名字 + 权限），所以重新
        ADD 时写进去就是完整文案 —— 不需要"按状态重建提示"那套逻辑。 */
-    if (g_msgTaskbarCreated && m == g_msgTaskbarCreated) { TrayAddIcon(); return 0; }
+    if (g_msgTaskbarCreated && m == g_msgTaskbarCreated) {
+        /* 新一轮任务栏广播：重新计算重试次数（成功会清掉失败提示标记）。
+           RDP 接管 / 主屏 DPI 变化时图标其实还在，由 TrayAddIcon 回退
+           NIM_MODIFY 刷新，不再走"注册失败"分支。 */
+        TrayRetryCancel();
+        TrayAddIcon();
+        return 0;
+    }
     if (m == WM_TRAYICON) {
         if (l == WM_RBUTTONUP) { ShowTrayMenu(); return 0; }
     } else if (m == WM_COMMAND) {
@@ -312,8 +322,26 @@ static LRESULT CALLBACK TrayWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
    ★ 挂失败必须能自愈：任务栏还没就绪、或进程处在受限的作业对象里时
      Shell_NotifyIcon 会直接返回 ERROR_ACCESS_DENIED。一次失败就放弃的话，
-     表现就是"程序压根没启动"。这里重试几次，彻底失败再弹一次提示。 */
+     表现就是"程序压根没启动"。这里重试几次，彻底失败再弹一次提示。
+
+   ★ TaskbarCreated 不保证"图标已被清空"：Windows 10 起主屏 DPI 变化、
+     RDP（mstsc）接管现有会话时也会广播，而通知区图标仍被 shell 保留。
+     此时 NIM_ADD 会因"图标已存在"失败（实测 E_FAIL，0x80004005）；
+     必须回退 NIM_MODIFY 刷新，否则每次远程连接都会重试到弹「注册失败」
+     （mstsc 连上即弹窗即由此触发）。见 tray.c 的 TrayRegister。 */
 static int g_trayRetry = 0;
+static BOOL g_trayWarned = FALSE;
+
+/* 取消待执行的重试并清零计数（新广播 / 成功 / 移除时用）。
+   警告标记不在这里清：持续失败只弹一次，直到成功挂上才清。 */
+static void TrayRetryCancel(void) {
+    if (g_trayWnd) KillTimer(g_trayWnd, IDT_TRAY_RETRY);
+    g_trayRetry = 0;
+}
+
+static BOOL TrayNotifyShell(void* ctx, UINT msg) {
+    return Shell_NotifyIconW(msg, (NOTIFYICONDATAW*)ctx);
+}
 
 static BOOL TrayAddIcon(void) {
     if (!g_trayWnd) return FALSE;
@@ -328,24 +356,46 @@ static BOOL TrayAddIcon(void) {
     _snwprintf_s(nid.szTip, sizeof(nid.szTip) / sizeof(WCHAR), _TRUNCATE,
                  L"%s v%s%s", APP_NAME, IME_VER_W,
                  ProcIsElevated() ? L"（管理员）" : L"");
-    BOOL ok = Shell_NotifyIconW(NIM_ADD, &nid);
-    if (ok) {
-        g_trayRetry = 0;
+    DWORD addErr = 0, modifyErr = 0;
+    TrayRegResult r = TrayRegister(TrayNotifyShell, &nid, &addErr, &modifyErr);
+    if (r != TRAY_REG_FAILED) {
+        TrayRetryCancel();
+        g_trayWarned = FALSE;
+        if (r == TRAY_REG_MODIFIED)
+            DbgLog(L"tray: icon kept by shell (add err=%lu), modify ok", addErr);
         return TRUE;
     }
-    DWORD err = GetLastError();
     if (g_trayRetry < TRAY_MAX_RETRY) {
         g_trayRetry++;
-        SetTimer(g_trayWnd, IDT_TRAY_RETRY, 700, NULL);
-        DbgLog(L"tray: add failed err=%lu, retry %d/%d", err, g_trayRetry, TRAY_MAX_RETRY);
-    } else {
-        DbgLog(L"tray: add failed err=%lu, giving up", err);
+        SetTimer(g_trayWnd, IDT_TRAY_RETRY, TRAY_RETRY_MS, NULL);
+        DbgLog(L"tray: add failed err=%lu, modify failed err=%lu, retry %d/%d",
+               addErr, modifyErr, g_trayRetry, TRAY_MAX_RETRY);
+    } else if (!g_trayWarned) {
+        g_trayWarned = TRUE;
+        DbgLog(L"tray: add failed err=%lu, modify failed err=%lu, giving up",
+               addErr, modifyErr);
         MessageBoxW(NULL,
                     L"托盘图标注册失败，程序仍会在光标旁显示提示，但无法从托盘操作。\n\n"
                     L"请用任务管理器结束 IMEIndicator 进程后重新启动。",
                     L"IMEIndicator", MB_ICONWARNING | MB_OK);
     }
     return FALSE;
+}
+
+/* 管理员运行时本窗口在 High 完整性，explorer（Medium）广播的 TaskbarCreated
+   会被 UIPI 拦掉：收不到通知，explorer 重启或 RDP 接管后就补不回图标。
+   注册消息号 >= 0xC000，可进白名单。Win7 以下没有该 API，忽略即可。 */
+static void TrayAllowTaskbarCreated(void) {
+    if (!g_trayWnd || !g_msgTaskbarCreated) return;
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    typedef BOOL (WINAPI* PFN_ChangeWindowMessageFilterEx)(HWND, UINT, DWORD, PBOOL);
+    PFN_ChangeWindowMessageFilterEx fn = u
+        ? (PFN_ChangeWindowMessageFilterEx)(void*)GetProcAddress(u, "ChangeWindowMessageFilterEx")
+        : NULL;
+    if (!fn) return;
+    /* MSGFLT_ALLOW = 1（不依赖 WINVER 宏是否暴露该常量） */
+    if (!fn(g_trayWnd, g_msgTaskbarCreated, 1, NULL))
+        DbgLog(L"tray: allow TaskbarCreated failed err=%lu", GetLastError());
 }
 
 static void TrayInstall(void) {
@@ -364,13 +414,15 @@ static void TrayInstall(void) {
                                 NULL, NULL, hi, NULL);
     if (!g_trayWnd) return;
 
+    TrayAllowTaskbarCreated();
     if (!g_icon) g_icon = MakeTrayIcon();
     TrayAddIcon();
 }
 
 static void TrayRemove(void) {
     if (!g_trayWnd) return;
-    KillTimer(g_trayWnd, IDT_TRAY_RETRY);
+    TrayRetryCancel();
+    g_trayWarned = FALSE;
     NOTIFYICONDATAW nid;
     ZeroMemory(&nid, sizeof(nid));
     nid.cbSize = sizeof(nid);

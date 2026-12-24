@@ -24,6 +24,10 @@ rem ---- shape rasterizer: area, antialiasing, premultiplied alpha ----
 call :run_test shape_test "tests\shape_test.c src\shape.c" ""
 if errorlevel 1 goto :fail
 
+rem ---- tray registration: fallback from duplicate NIM_ADD to NIM_MODIFY (RDP/DPI TaskbarCreated) ----
+call :run_test tray_test "tests\tray_test.c src\tray.c" ""
+if errorlevel 1 goto :fail
+
 rem ---- settings UI painting: coverage AA, premultiplied layer, AlphaBlend ----
 call :run_test uipaint_test "tests\uipaint_test.c src\uipaint.c" "user32.lib gdi32.lib msimg32.lib"
 if errorlevel 1 goto :fail
